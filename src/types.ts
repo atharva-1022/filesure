@@ -36,4 +36,8 @@ export interface SearchOutcome {
   truncated: boolean;
   tooShort: boolean;
   emptyQuery: boolean;
+  excludedByFilters: boolean;
+  unfilteredHitCount: number;
+  noCompaniesInFilter: boolean;
+  unsearchableQuery: boolean;
 }

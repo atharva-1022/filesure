@@ -1,7 +1,8 @@
 import type { Company, SearchHit, SearchOutcome, SearchQuery } from "./types";
 
 export const MAX_QUERY_LENGTH = 80;
-export const MIN_QUERY_LENGTH = 2;
+export const MIN_QUERY_LENGTH = 3;
+export const MIN_CIN_QUERY_LENGTH = 4;
 
 const LEGAL_WORDS = new Set([
   "private",
@@ -21,6 +22,17 @@ export function normalizeText(value: string): string {
     .toLowerCase()
     .replace(/&/g, " and ")
     .replace(/[^a-z0-9]+/g, " ")
+    .replace(/\bpvt\b/g, "private")
+    .replace(/\bltd\b/g, "limited")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function normalizeExact(value: string): string {
+  return value
+    .toLowerCase()
+    .replace(/&/g, " and ")
+    .replace(/[^a-z0-9()]+/g, " ")
     .replace(/\bpvt\b/g, "private")
     .replace(/\bltd\b/g, "limited")
     .replace(/\s+/g, " ")
@@ -119,24 +131,32 @@ function fieldScore(query: string, field: string): {
 } {
   if (!field) return { score: 0, spellingClose: false };
 
+  const qExact = normalizeExact(query);
+  const fExact = normalizeExact(field);
+  if (qExact && fExact && qExact === fExact) {
+    return { score: 900, spellingClose: false };
+  }
+
   const qNorm = normalizeText(query);
   const fNorm = normalizeText(field);
   if (!qNorm || !fNorm) return { score: 0, spellingClose: false };
 
-  if (qNorm === fNorm) return { score: 520, spellingClose: false };
-  if (fNorm.startsWith(qNorm)) return { score: 430, spellingClose: false };
-  if (fNorm.includes(qNorm) && qNorm.length >= 4) {
-    return { score: 360, spellingClose: false };
-  }
-
-  const qCompact = qNorm.replace(/ /g, "");
-  const fCompact = fNorm.replace(/ /g, "");
-  if (qCompact.length >= 5 && fCompact.includes(qCompact)) {
-    return { score: 340, spellingClose: false };
-  }
+  if (qNorm === fNorm) return { score: 820, spellingClose: false };
 
   const qTokens = significantTokens(query);
   const fTokens = significantTokens(field);
+  const qSig = qTokens.join(" ");
+  const fSig = fTokens.join(" ");
+  if (qSig.length >= 3 && fSig.startsWith(qSig)) return { score: 430, spellingClose: false };
+  if (fSig.includes(qSig) && qSig.length >= 5) {
+    return { score: 360, spellingClose: false };
+  }
+
+  const qCompact = qSig.replace(/ /g, "");
+  const fCompact = fSig.replace(/ /g, "");
+  if (qCompact.length >= 6 && fCompact.includes(qCompact)) {
+    return { score: 340, spellingClose: false };
+  }
   if (qTokens.length === 0 || fTokens.length === 0) {
     return { score: 0, spellingClose: false };
   }
@@ -194,13 +214,33 @@ export function searchCompanies(
   const truncated = raw.trim().length > MAX_QUERY_LENGTH;
   const text = raw.trim().slice(0, MAX_QUERY_LENGTH);
   const emptyQuery = text.length === 0;
-  const tooShort = !emptyQuery && text.length < MIN_QUERY_LENGTH && !looksLikeCinQuery(text);
+  const cinFragment = compactCin(text);
+  const cinLike = looksLikeCinQuery(text);
+  const tooShort =
+    !emptyQuery &&
+    ((text.length < MIN_QUERY_LENGTH && !cinLike) ||
+      (cinLike &&
+        cinFragment.length < MIN_CIN_QUERY_LENGTH &&
+        significantTokens(text).length <= 1));
+  const unsearchableQuery =
+    !emptyQuery && !tooShort && !cinLike && significantTokens(text).length === 0 && normalizeText(text).length === 0;
 
   const filtered = companies.filter((company) => {
     if (query.state && company.state !== query.state) return false;
     if (query.status && company.status !== query.status) return false;
     return true;
   });
+
+  const base = {
+    queryUsed: text,
+    truncated,
+    tooShort: false,
+    emptyQuery,
+    excludedByFilters: false,
+    unfilteredHitCount: 0,
+    noCompaniesInFilter: false,
+    unsearchableQuery: false,
+  };
 
   if (emptyQuery) {
     const browsing = Boolean(query.state || query.status);
@@ -217,15 +257,23 @@ export function searchCompanies(
           }))
       : [];
 
-    return { hits, queryUsed: text, truncated, tooShort: false, emptyQuery: true };
+    return {
+      ...base,
+      hits,
+      noCompaniesInFilter: browsing && hits.length === 0,
+    };
   }
 
   if (tooShort) {
-    return { hits: [], queryUsed: text, truncated, tooShort: true, emptyQuery: false };
+    return { ...base, hits: [], tooShort: true };
   }
 
-  if (!looksLikeCinQuery(text) && significantTokens(text).length === 0) {
-    return { hits: [], queryUsed: text, truncated, tooShort: false, emptyQuery: false };
+  if (unsearchableQuery || (!cinLike && significantTokens(text).length === 0)) {
+    return {
+      ...base,
+      hits: [],
+      unsearchableQuery: unsearchableQuery || normalizeText(text).length === 0,
+    };
   }
 
   const hits: SearchHit[] = [];
@@ -248,7 +296,8 @@ export function searchCompanies(
         spellingClose = name.spellingClose;
       }
     } else if (oldName.score > 0 && oldName.score > score) {
-      score = oldName.score;
+      score =
+        oldName.score >= 900 ? 860 : oldName.score >= 820 ? 800 : oldName.score;
       matchKind = "old_name";
       matchLabel = oldName.spellingClose
         ? "Close spelling of the former name"
@@ -278,12 +327,39 @@ export function searchCompanies(
     if (kindRank[a.matchKind] !== kindRank[b.matchKind]) {
       return kindRank[a.matchKind] - kindRank[b.matchKind];
     }
+    const closeness = hitCloseness(text, a) - hitCloseness(text, b);
+    if (closeness !== 0) return closeness;
     if (a.company.status === "Active" && b.company.status !== "Active") return -1;
     if (b.company.status === "Active" && a.company.status !== "Active") return 1;
-    return a.company.name.localeCompare(b.company.name);
+    return (
+      a.company.name.localeCompare(b.company.name) ||
+      a.company.companyNumber.localeCompare(b.company.companyNumber)
+    );
   });
 
-  return { hits, queryUsed: text, truncated, tooShort: false, emptyQuery: false };
+  if (hits.length === 0 && (query.state || query.status)) {
+    const unrestricted = searchCompanies(companies, {
+      text,
+      state: "",
+      status: "",
+    });
+    return {
+      ...base,
+      hits,
+      excludedByFilters: unrestricted.hits.length > 0,
+      unfilteredHitCount: unrestricted.hits.length,
+    };
+  }
+
+  return { ...base, hits };
+}
+
+function hitCloseness(query: string, hit: SearchHit): number {
+  if (hit.matchKind === "cin") {
+    return editDistance(compactCin(query), hit.company.companyNumber);
+  }
+  const field = hit.matchKind === "old_name" ? hit.company.oldName : hit.company.name;
+  return editDistance(normalizeExact(query), normalizeExact(field));
 }
 
 export function uniqueSorted(values: string[]): string[] {
